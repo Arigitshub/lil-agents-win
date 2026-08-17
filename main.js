@@ -8,22 +8,36 @@ const PROVIDERS = {
     name: 'Claude',
     binary: 'claude',
     args: ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--dangerously-skip-permissions'],
-    inputMode: 'stream-json', // sends JSON to stdin
+    inputMode: 'stream-json',
     install: 'npm install -g @anthropic-ai/claude-code',
   },
   codex: {
     name: 'Codex',
     binary: 'codex',
     args: ['exec', '--json', '--full-auto', '--skip-git-repo-check'],
-    inputMode: 'arg', // message is appended as last arg
+    inputMode: 'arg',
     install: 'npm install -g @openai/codex',
   },
   gemini: {
     name: 'Gemini',
     binary: 'gemini',
-    args: ['--yolo', '-p'],
+    args: ['--yolo', '-p', '--model', 'gemini-2.5-flash'],
     inputMode: 'arg',
     install: 'npm install -g @google/gemini-cli',
+  },
+  openclaw: {
+    name: 'OpenClaw',
+    binary: 'openclaw',
+    args: ['agent', '--stream', '--yolo'],
+    inputMode: 'arg',
+    install: 'npm install -g @openclaw/agent-cli || curl -fsSL https://openclaw.ai/install.sh | bash',
+  },
+  ollama: {
+    name: 'Ollama (Local)',
+    binary: 'ollama',
+    args: ['run', 'llama3.2'],
+    inputMode: 'arg',
+    install: 'winget install Ollama.Ollama || curl -fsSL https://ollama.com/install.sh | sh',
   },
   copilot: {
     name: 'Copilot',

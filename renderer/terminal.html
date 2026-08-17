@@ -241,6 +241,13 @@
       <div class="dropdown-item" data-provider="Claude">Claude Code</div>
       <div class="dropdown-item" data-provider="Codex">Codex</div>
       <div class="dropdown-item" data-provider="Gemini">Gemini CLI</div>
+      <div class="dropdown-item" data-provider="OpenClaw">OpenClaw Provider</div>
+      <div class="dropdown-item" data-provider="Ollama">Ollama (Local LLM)</div>
+      <div class="dropdown-item" data-provider="Copilot">Copilot CLI</div>
+      <div class="dropdown-item" data-provider="OpenCode">OpenCode</div>
+    </div>
+      <div class="dropdown-item" data-provider="Codex">Codex</div>
+      <div class="dropdown-item" data-provider="Gemini">Gemini CLI</div>
       <div class="dropdown-item" data-provider="Copilot">Copilot CLI</div>
       <div class="dropdown-item" data-provider="OpenCode">OpenCode</div>
     </div>
@@ -374,11 +381,28 @@
     const text = input.value.trim();
     input.value = '';
 
-    // Handle slash commands
-    if (text === '/clear') {
+    // Handle slash commands (PR #25 & PR #38)
+    if (text === '/clear' || text === '/reset') {
       window.lilAgents.resetSession();
       messages.innerHTML = '';
       currentStreamEl = null;
+      appendMsg('bot', 'session reset.');
+      return;
+    }
+    if (text === '/copy') {
+      if (lastAssistantText) {
+        navigator.clipboard.writeText(lastAssistantText);
+        appendMsg('bot', 'copied last response to clipboard.');
+      }
+      return;
+    }
+    if (text === '/help') {
+      appendMsg('bot', 'available commands: /clear, /reset, /copy, /provider <name>');
+      return;
+    }
+    if (text.startsWith('/provider ')) {
+      const pName = text.replace('/provider ', '').trim();
+      window.lilAgents.switchProvider({ characterName: agentName, providerName: pName });
       return;
     }
     if (text === '/copy') {
