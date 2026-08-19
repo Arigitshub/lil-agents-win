@@ -83,3 +83,6 @@ dist-electron/
 *.rpm
 *.snap
 *.blockmap
+
+# Nested Autonomous Subprojects (Excluded by Automnimes Engine)
+/docs/
