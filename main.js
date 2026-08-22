@@ -2,6 +2,15 @@ const { app, BrowserWindow, Tray, Menu, screen, ipcMain, nativeImage } = require
 const path = require('path');
 const { spawn, execSync } = require('child_process');
 
+const {
+  DesktopOverlayManager,
+  Win32WindowTracker,
+  SpriteCharacter,
+  SpriteState,
+  IpcServer,
+  randomRange,
+} = require('./src');
+
 // ── Provider definitions (mirrors AgentSession.swift) ─────────────────────────
 const PROVIDERS = {
   claude: {
@@ -68,161 +77,33 @@ function detectAvailableProviders() {
   return available;
 }
 
-// ── Character state (mirrors WalkerCharacter.swift) ───────────────────────────
-class WalkerCharacter {
+// ── Extended Character Class with State Machine & Win32 Ledge Tracking ───────
+class WalkerCharacter extends SpriteCharacter {
   constructor(name, videoFile, opts = {}) {
-    this.name = name;
-    this.videoFile = videoFile;
-    this.displayHeight = 150;
-    this.displayWidth = Math.round(this.displayHeight * (1080 / 1920));
-
-    // Walk timing from frame analysis (matches Swift)
-    this.accelStart    = opts.accelStart    ?? 3.0;
-    this.fullSpeedStart= opts.fullSpeedStart?? 3.75;
-    this.decelStart    = opts.decelStart    ?? 7.5;
-    this.walkStop      = opts.walkStop      ?? 8.25;
-    this.videoDuration = 10.0;
-    this.walkAmountRange = opts.walkAmountRange ?? [0.25, 0.5];
-    this.yOffset       = opts.yOffset       ?? 0;
-
-    // Walk state
-    this.positionProgress = opts.startPos ?? 0.3;
-    this.isWalking  = false;
-    this.isPaused   = true;
-    this.isIdle     = false;   // idle = clicked, showing popover
-    this.goingRight = true;
-    this.walkStartTime = 0;
-    this.walkStartPos  = 0;
-    this.walkEndPos    = 0;
-    this.pauseEndTime  = Date.now() + randomRange(500, 3000);
-
-    // Windows
-    this.win = null;        // character window
-    this.popoverWin = null; // chat popover
-
-    // Agent session
-    this.process = null;
-    this.isBusy  = false;
-    this.providerKey = 'claude'; // default per char
-    this.hidden = false;
+    super(name, videoFile, opts);
   }
 
-  // Movement curve (matches Swift movementPosition)
-  movementPosition(videoTime) {
-    const dIn  = this.fullSpeedStart - this.accelStart;
-    const dLin = this.decelStart - this.fullSpeedStart;
-    const dOut = this.walkStop - this.decelStart;
-    const v = 1.0 / (dIn / 2.0 + dLin + dOut / 2.0);
-
-    if (videoTime <= this.accelStart) return 0.0;
-    if (videoTime <= this.fullSpeedStart) {
-      const t = videoTime - this.accelStart;
-      return v * t * t / (2.0 * dIn);
-    }
-    if (videoTime <= this.decelStart) {
-      const easeInDist = v * dIn / 2.0;
-      const t = videoTime - this.fullSpeedStart;
-      return easeInDist + v * t;
-    }
-    if (videoTime <= this.walkStop) {
-      const easeInDist = v * dIn / 2.0;
-      const linearDist = v * dLin;
-      const t = videoTime - this.decelStart;
-      return easeInDist + linearDist + v * (t - t * t / (2.0 * dOut));
-    }
-    return 1.0;
+  // Getter for popover/idle state
+  get isIdle() {
+    return this.fsm.getState() === SpriteState.IDLE;
   }
 
-  startWalk(travelDistance) {
-    this.isPaused  = false;
-    this.isWalking = true;
-    this.walkStartTime = Date.now();
-
-    if (this.positionProgress > 0.85) this.goingRight = false;
-    else if (this.positionProgress < 0.15) this.goingRight = true;
-    else this.goingRight = Math.random() > 0.5;
-
-    this.walkStartPos = this.positionProgress;
-    const refWidth = 500;
-    const walkPx = randomRange(this.walkAmountRange[0], this.walkAmountRange[1]) * refWidth;
-    const walkAmount = travelDistance > 0 ? walkPx / travelDistance : 0.3;
-
-    if (this.goingRight) {
-      this.walkEndPos = Math.min(this.walkStartPos + walkAmount, 1.0);
-    } else {
-      this.walkEndPos = Math.max(this.walkStartPos - walkAmount, 0.0);
-    }
-
-    // Tell renderer to play + flip
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.webContents.send('walk', { playing: true, goingRight: this.goingRight });
+  set isIdle(val) {
+    if (val) {
+      this.fsm.transition(SpriteState.IDLE);
+    } else if (this.fsm.getState() === SpriteState.IDLE) {
+      this.enterPause();
     }
   }
 
-  enterPause() {
-    this.isWalking = false;
-    this.isPaused  = true;
-    this.pauseEndTime = Date.now() + randomRange(5000, 12000);
-
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.webContents.send('walk', { playing: false, goingRight: this.goingRight });
-    }
+  get isWalking() {
+    return this.fsm.getState() === SpriteState.WALKING;
   }
 
-  // Calculate Y: on Windows, Y=0 is top of screen, increases downward.
-  // areaTopY = the Y coordinate of the top edge of the taskbar.
-  // We want the character's feet to sit right at the taskbar, with some
-  // of the bottom (15%) overlapping the taskbar for a natural look.
-  getY(areaTopY) {
-    // Shift the character UP by its full height, then let 15% of the
-    // bottom hang over the taskbar edge so feet touch the bar.
-    return Math.round(areaTopY - this.displayHeight * 0.85 + this.yOffset);
-  }
-
-  updateFrame(areaX, areaWidth, areaTopY) {
-    if (this.isIdle) {
-      const travelDist = Math.max(areaWidth - this.displayWidth, 0);
-      const x = Math.round(areaX + travelDist * this.positionProgress);
-      const y = this.getY(areaTopY);
-      if (this.win && !this.win.isDestroyed()) this.win.setPosition(x, y);
-      return;
-    }
-
-    const now = Date.now();
-    const travelDist = Math.max(areaWidth - this.displayWidth, 0);
-
-    if (this.isPaused) {
-      if (now >= this.pauseEndTime) {
-        this.startWalk(travelDist);
-      } else {
-        const x = Math.round(areaX + travelDist * this.positionProgress);
-        const y = this.getY(areaTopY);
-        if (this.win && !this.win.isDestroyed()) this.win.setPosition(x, y);
-        return;
-      }
-    }
-
-    if (this.isWalking) {
-      const elapsed = (now - this.walkStartTime) / 1000;
-      const videoTime = Math.min(elapsed, this.videoDuration);
-
-      const walkNorm = elapsed >= this.videoDuration ? 1.0 : this.movementPosition(videoTime);
-      const pos = this.walkStartPos + (this.walkEndPos - this.walkStartPos) * walkNorm;
-      this.positionProgress = Math.min(Math.max(pos, 0), 1);
-
-      if (elapsed >= this.videoDuration) {
-        this.enterPause();
-        return;
-      }
-
-      const x = Math.round(areaX + travelDist * this.positionProgress);
-      const y = this.getY(areaTopY);
-      if (this.win && !this.win.isDestroyed()) this.win.setPosition(x, y);
-    }
+  get isPaused() {
+    return this.fsm.getState() === SpriteState.PAUSED;
   }
 }
-
-function randomRange(a, b) { return a + Math.random() * (b - a); }
 
 // ── App state ─────────────────────────────────────────────────────────────────
 let characters = [];
@@ -234,7 +115,16 @@ let currentTheme = 'Peach';
 let soundsEnabled = true;
 let availableProviders = {};
 
+let overlayManager = null;
+let windowTracker = null;
+let ipcServer = null;
+
 app.whenReady().then(() => {
+  overlayManager = new DesktopOverlayManager({ screenModule: screen });
+  overlayManager.refreshDisplays();
+
+  windowTracker = new Win32WindowTracker({ pollInterval: 200, autoStart: true });
+
   availableProviders = detectAvailableProviders();
   const defaultProv = Object.keys(PROVIDERS).find(k => availableProviders[k]) || 'claude';
 
@@ -266,11 +156,23 @@ app.whenReady().then(() => {
   });
   setupTray();
   startTick();
+  setupIpcServer();
+
+  // Window tracker event broadcasts
+  windowTracker.on('foreground-changed', (info) => {
+    ipcServer?.broadcast('window.foreground_changed', info);
+  });
+  windowTracker.on('window-minimized', (info) => {
+    ipcServer?.broadcast('window.minimized', info);
+  });
 
   // IPC: character clicked
   ipcMain.on('character-clicked', (e) => {
     const char = characters.find(c => c.win && c.win.webContents === e.sender);
     if (!char) return;
+
+    ipcServer?.broadcast('sprite.clicked', { character: char.name });
+
     if (char.isIdle) {
       closePopover(char);
     } else {
@@ -302,7 +204,6 @@ app.whenReady().then(() => {
     characters.forEach(char => {
       if (char.win && !char.win.isDestroyed()) {
         char.win.setAlwaysOnTop(value, value ? 'screen-saver' : 'normal');
-        // BUGFIX: Show in taskbar if NOT on top, so they can be found!
         char.win.setSkipTaskbar(!value); 
       }
       if (char.popoverWin && !char.popoverWin.isDestroyed()) {
@@ -321,38 +222,186 @@ app.whenReady().then(() => {
   });
 
   ipcMain.on('switch-theme', (e, themeName) => {
-    const formatted = themeName.charAt(0).toUpperCase() + themeName.slice(1).toLowerCase();
-    currentTheme = formatted;
-    characters.forEach(c => {
-      if (c.popoverWin && !c.popoverWin.isDestroyed()) {
-        c.popoverWin.webContents.send('theme-change', formatted);
-      }
-    });
-    rebuildTrayMenu();
+    switchTheme(themeName);
   });
 });
 
+function switchTheme(themeName) {
+  const formatted = themeName.charAt(0).toUpperCase() + themeName.slice(1).toLowerCase();
+  currentTheme = formatted;
+  characters.forEach(c => {
+    if (c.popoverWin && !c.popoverWin.isDestroyed()) {
+      c.popoverWin.webContents.send('theme-change', formatted);
+    }
+  });
+  rebuildTrayMenu();
+  ipcServer?.broadcast('engine.theme_changed', { theme: formatted });
+}
+
+// ── Setup Local IPC Socket Server ───────────────────────────────────────────
+function setupIpcServer() {
+  ipcServer = new IpcServer({
+    port: 42424,
+    pipePath: '\\\\.\\pipe\\lil-agents-ipc',
+  });
+
+  // RPC Handlers
+  ipcServer.registerHandler('ambient.notify', async (params) => {
+    const { character, message, durationMs = 4000 } = params;
+    const target = character ? characters.find(c => c.name.toLowerCase() === character.toLowerCase()) : characters.find(c => !c.hidden);
+    if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+
+    target.setThinking(true, message);
+    setTimeout(() => {
+      if (target.isBusy) {
+        target.setThinking(false);
+      }
+    }, durationMs);
+
+    ipcServer.broadcast('ambient.notified', { character: target.name, message });
+    return { success: true, character: target.name, message };
+  });
+
+  ipcServer.registerHandler('ambient.thought', async (params) => {
+    const { character, text, isThinking = true } = params;
+    const target = character ? characters.find(c => c.name.toLowerCase() === character.toLowerCase()) : characters.find(c => !c.hidden);
+    if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+
+    target.setThinking(isThinking, text);
+    ipcServer.broadcast('ambient.thought_updated', { character: target.name, text, isThinking });
+    return { success: true, character: target.name, isThinking, text };
+  });
+
+  ipcServer.registerHandler('ambient.celebrate', async (params) => {
+    const { character, message = 'done!' } = params;
+    const target = character ? characters.find(c => c.name.toLowerCase() === character.toLowerCase()) : characters.find(c => !c.hidden);
+    if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+
+    target.celebrate(message);
+    ipcServer.broadcast('ambient.celebrated', { character: target.name, message });
+    return { success: true, character: target.name, message };
+  });
+
+  ipcServer.registerHandler('ambient.interrupt', async (params) => {
+    const { reason = '90s cognitive pause', countdown = 90 } = params;
+    characters.forEach(c => {
+      if (!c.hidden) {
+        c.setThinking(true, `⏸️ ${reason} (${countdown}s)`);
+      }
+    });
+
+    ipcServer.broadcast('ambient.interrupt_started', { reason, countdown, timestamp: Date.now() });
+    return { success: true, reason, countdown };
+  });
+
+  ipcServer.registerHandler('sprite.move', async (params) => {
+    const { character, progress } = params;
+    const target = characters.find(c => c.name.toLowerCase() === (character || '').toLowerCase());
+    if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+
+    if (progress !== undefined) {
+      target.positionProgress = Math.max(0, Math.min(progress, 1.0));
+    }
+    return target.getStatus();
+  });
+
+  ipcServer.registerHandler('sprite.set_state', async (params) => {
+    const { character, state, data = {} } = params;
+    const target = characters.find(c => c.name.toLowerCase() === (character || '').toLowerCase());
+    if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+
+    const ok = target.fsm.transition(state, data, true);
+    return { success: ok, character: target.name, state: target.fsm.getState() };
+  });
+
+  ipcServer.registerHandler('sprite.perch', async (params) => {
+    const { character } = params;
+    const target = characters.find(c => c.name.toLowerCase() === (character || '').toLowerCase());
+    if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+
+    const ledge = windowTracker?.getPerchableLedge();
+    if (!ledge) throw { code: -32003, message: 'No valid foreground window ledge available to perch on' };
+
+    target.perchOnLedge(ledge);
+    ipcServer.broadcast('sprite.perched', { character: target.name, ledge });
+    return { success: true, character: target.name, ledge };
+  });
+
+  ipcServer.registerHandler('sprite.get_status', async (params) => {
+    const { character } = params || {};
+    if (character) {
+      const target = characters.find(c => c.name.toLowerCase() === character.toLowerCase());
+      if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+      return target.getStatus();
+    }
+    return characters.map(c => c.getStatus());
+  });
+
+  ipcServer.registerHandler('window.get_foreground', async () => {
+    const fg = windowTracker?.getForegroundWindow();
+    const ledge = windowTracker?.getPerchableLedge();
+    return { foregroundWindow: fg, perchableLedge: ledge };
+  });
+
+  ipcServer.registerHandler('engine.list_characters', async () => {
+    return {
+      characters: characters.map(c => ({
+        name: c.name,
+        hidden: c.hidden,
+        providerKey: c.providerKey,
+        providerName: PROVIDERS[c.providerKey]?.name || c.providerKey,
+        state: c.fsm.getState(),
+      })),
+      currentTheme,
+      providers: PROVIDERS,
+      availableProviders,
+    };
+  });
+
+  ipcServer.registerHandler('engine.set_theme', async (params) => {
+    const { theme } = params;
+    if (!theme) throw { code: -32602, message: 'Missing theme name' };
+    switchTheme(theme);
+    return { success: true, currentTheme };
+  });
+
+  ipcServer.registerHandler('engine.set_provider', async (params) => {
+    const { character, provider } = params;
+    const target = characters.find(c => c.name.toLowerCase() === (character || '').toLowerCase());
+    if (!target) throw { code: -32001, message: `Character '${character}' not found` };
+
+    const key = Object.keys(PROVIDERS).find(k => PROVIDERS[k].name.toLowerCase() === provider.toLowerCase() || k === provider.toLowerCase());
+    if (!key) throw { code: -32602, message: `Provider '${provider}' not recognized` };
+
+    switchProvider(target, key);
+    return { success: true, character: target.name, provider: PROVIDERS[key].name };
+  });
+
+  ipcServer.listen().catch((err) => {
+    console.warn('IPC Server listen warning:', err.message);
+  });
+}
+
 app.on('window-all-closed', () => { /* keep tray alive */ });
+
+app.on('before-quit', () => {
+  windowTracker?.stop();
+  ipcServer?.close();
+});
 
 // ── Create character window ──────────────────────────────────────────────────
 function createCharacterWindow(char) {
-  const win = new BrowserWindow({
+  const { options, level } = overlayManager.getOverlayWindowOptions({
     width: char.displayWidth,
     height: char.displayHeight,
-    transparent: true,
-    frame: false,
-    alwaysOnTop: true,
-    hasShadow: false,
-    skipTaskbar: true,
-    resizable: false,
+    preloadPath: path.join(__dirname, 'preload.js'),
+    level: 'screen-saver',
     focusable: false,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-    },
   });
-  win.setAlwaysOnTop(true, 'screen-saver');
-  win.setIgnoreMouseEvents(false);
+
+  const win = new BrowserWindow(options);
+  overlayManager.applyOverlayWindowStyles(win, { alwaysOnTop: true, level, ignoreMouse: false });
+
   // Load the character renderer HTML
   win.loadFile(path.join(__dirname, 'renderer', 'character.html'), {
     query: { video: char.videoFile, name: char.name },
@@ -360,6 +409,11 @@ function createCharacterWindow(char) {
   win.webContents.on('did-finish-load', () => {
     win.webContents.send('walk', { playing: false, goingRight: char.goingRight });
   });
+
+  char.fsm.on('state-changed', (ev) => {
+    ipcServer?.broadcast('sprite.state_changed', { character: char.name, ...ev });
+  });
+
   char.win = win;
 }
 
@@ -369,15 +423,13 @@ function openPopover(char) {
   characters.forEach(c => { if (c !== char && c.isIdle) closePopover(c); });
 
   char.isIdle = true;
-  char.isWalking = false;
-  char.isPaused = true;
   if (char.win && !char.win.isDestroyed()) {
     char.win.webContents.send('walk', { playing: false, goingRight: char.goingRight });
   }
 
   if (!char.popoverWin || char.popoverWin.isDestroyed()) {
     const popW = 420, popH = 310;
-    const charBounds = char.win.getBounds();
+    const charBounds = char.win ? char.win.getBounds() : { x: 200, y: 500, width: char.displayWidth };
     let px = Math.round(charBounds.x + charBounds.width / 2 - popW / 2);
     let py = charBounds.y - popH - 10;
 
@@ -386,20 +438,19 @@ function openPopover(char) {
     px = Math.max(wa.x + 4, Math.min(px, wa.x + wa.width - popW - 4));
     py = Math.max(wa.y + 4, py);
 
-    const pop = new BrowserWindow({
-      width: popW, height: popH,
-      x: px, y: py,
-      transparent: true,
-      frame: false,
-      alwaysOnTop: true,
-      resizable: false,
-      skipTaskbar: true,
-      webPreferences: {
-        preload: path.join(__dirname, 'preload.js'),
-        contextIsolation: true,
-      },
+    const { options, level } = overlayManager.getOverlayWindowOptions({
+      width: popW,
+      height: popH,
+      x: px,
+      y: py,
+      preloadPath: path.join(__dirname, 'preload.js'),
+      level: 'pop-up-menu',
+      focusable: true,
     });
-    pop.setAlwaysOnTop(true, 'pop-up-menu');
+
+    const pop = new BrowserWindow(options);
+    overlayManager.applyOverlayWindowStyles(pop, { alwaysOnTop: true, level });
+
     pop.loadFile(path.join(__dirname, 'renderer', 'terminal.html'), {
       query: { name: char.name, theme: currentTheme, provider: PROVIDERS[char.providerKey].name },
     });
@@ -419,11 +470,10 @@ function closePopover(char) {
     char.popoverWin.hide();
   }
   char.isIdle = false;
-  char.pauseEndTime = Date.now() + randomRange(2000, 5000);
 
   // Show thinking bubble if still busy
   if (char.isBusy && char.win && !char.win.isDestroyed()) {
-    char.win.webContents.send('thinking', true);
+    char.win.webContents.send('thinking', true, char.thoughtText);
   }
 }
 
@@ -470,11 +520,7 @@ function setupProcessHandlers(char, proc) {
           // Detect turn completion (varies by provider)
           const doneTypes = ['result', 'turn.completed', 'done', 'end', 'complete'];
           if (doneTypes.includes(json.type)) {
-            char.isBusy = false;
-            if (char.win && !char.win.isDestroyed()) {
-              char.win.webContents.send('thinking', false);
-              char.win.webContents.send('completion', true);
-            }
+            char.celebrate();
           }
         } catch (e) {
           // Non-JSON line — send as plain text (Gemini fallback)
@@ -502,11 +548,7 @@ function setupProcessHandlers(char, proc) {
   proc.on('close', () => {
     char.process = null;
     if (char.isBusy) {
-      char.isBusy = false;
-      if (char.win && !char.win.isDestroyed()) {
-        char.win.webContents.send('thinking', false);
-        char.win.webContents.send('completion', true);
-      }
+      char.celebrate();
     }
     if (char.popoverWin && !char.popoverWin.isDestroyed()) {
       char.popoverWin.webContents.send('cli-exit');
@@ -519,10 +561,7 @@ function sendMessage(char, msg) {
   const prov = PROVIDERS[char.providerKey];
   if (!prov) return;
 
-  char.isBusy = true;
-  if (char.win && !char.win.isDestroyed()) {
-    char.win.webContents.send('thinking', true);
-  }
+  char.setThinking(true);
 
   if (prov.inputMode === 'stream-json') {
     // Claude: write JSON to stdin of persistent process
@@ -571,19 +610,11 @@ function switchProvider(char, providerKey) {
 // ── Tick loop (like CVDisplayLink) ──────────────────────────────────────────
 function startTick() {
   tickInterval = setInterval(() => {
-    const primaryDisplay = screen.getPrimaryDisplay();
-    const wa = primaryDisplay.workArea;
+    if (!overlayManager) return;
+    const metrics = overlayManager.getGeometryMetrics();
+    const activeLedge = windowTracker ? windowTracker.getPerchableLedge() : null;
 
-    // workArea excludes the taskbar. On a typical bottom-taskbar setup:
-    //   wa.y = 0 (top of usable area)
-    //   wa.y + wa.height = top edge of the taskbar
-    const taskbarTopY = wa.y + wa.height;
-
-    // Walk area = full work area width with small margins
-    const areaX = wa.x + 50;
-    const areaWidth = wa.width - 100;
-
-    characters.forEach(c => c.updateFrame(areaX, areaWidth, taskbarTopY));
+    characters.forEach(c => c.updateFrame(metrics.walkArea, activeLedge));
   }, 1000 / 60); // 60fps
 }
 
@@ -625,7 +656,7 @@ function rebuildTrayMenu() {
     { label: 'Sounds', type: 'checkbox', checked: soundsEnabled, click: (item) => { soundsEnabled = item.checked; } },
     { label: 'Style', submenu: THEMES.map(t => ({
       label: t, type: 'radio', checked: t === currentTheme,
-      click: () => { currentTheme = t; characters.forEach(c => { if (c.popoverWin && !c.popoverWin.isDestroyed()) c.popoverWin.webContents.send('theme-change', t); }); },
+      click: () => { switchTheme(t); },
     }))},
     { type: 'separator' },
     { label: 'Quit', click: () => {
@@ -651,12 +682,8 @@ function bringAllToFront() {
 }
 
 function resetPositions() {
-  const primaryDisplay = screen.getPrimaryDisplay();
-  const wa = primaryDisplay.workArea;
-  const areaWidth = wa.width - 100;
-  
-  characters[0].positionProgress = 0.3;
-  characters[1].positionProgress = 0.7;
+  if (characters[0]) characters[0].positionProgress = 0.3;
+  if (characters[1]) characters[1].positionProgress = 0.7;
   
   characters.forEach(char => {
     if (char.popoverWin && !char.popoverWin.isDestroyed()) {

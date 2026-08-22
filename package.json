@@ -6,7 +6,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder"
+    "build": "electron-builder",
+    "test": "node --test test/**/*.test.js"
   },
   "build": {
     "appId": "com.lilagents.win",
@@ -18,6 +19,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "src/**/*",
       "renderer/**/*",
       "public/assets/**/*"
     ]

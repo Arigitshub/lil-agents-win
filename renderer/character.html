@@ -123,22 +123,30 @@
     }
   });
 
-  window.lilAgents.onThinking((val) => {
+  window.lilAgents.onThinking((val, phrase) => {
     isThinking = val;
     if (val) {
-      showRandomPhrase();
-      phraseInterval = setInterval(showRandomPhrase, 3500);
+      if (phrase) {
+        bubble.textContent = phrase;
+        bubble.className = 'visible';
+      } else {
+        showRandomPhrase();
+      }
+      clearInterval(phraseInterval);
+      if (!phrase) {
+        phraseInterval = setInterval(showRandomPhrase, 3500);
+      }
     } else {
       clearInterval(phraseInterval);
       bubble.className = '';
     }
   });
 
-  window.lilAgents.onCompletion(() => {
+  window.lilAgents.onCompletion((_val, phrase) => {
     clearInterval(phraseInterval);
     isThinking = false;
-    const phrase = completionPhrases[Math.floor(Math.random() * completionPhrases.length)];
-    bubble.textContent = phrase;
+    const msg = phrase || completionPhrases[Math.floor(Math.random() * completionPhrases.length)];
+    bubble.textContent = msg;
     bubble.className = 'visible completion';
     setTimeout(() => { bubble.className = ''; }, 3000);
   });

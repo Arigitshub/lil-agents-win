@@ -2,8 +2,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('lilAgents', {
   onWalk:       (cb) => ipcRenderer.on('walk',         (_e, data) => cb(data)),
-  onThinking:   (cb) => ipcRenderer.on('thinking',     (_e, val)  => cb(val)),
-  onCompletion: (cb) => ipcRenderer.on('completion',   (_e, val)  => cb(val)),
+  onThinking:   (cb) => ipcRenderer.on('thinking',     (_e, val, phrase)  => cb(val, phrase)),
+  onCompletion: (cb) => ipcRenderer.on('completion',   (_e, val, phrase)  => cb(val, phrase)),
   onCliData:    (cb) => ipcRenderer.on('cli-data',     (_e, json) => cb(json)),
   onCliError:   (cb) => ipcRenderer.on('cli-error',    (_e, text) => cb(text)),
   onCliExit:    (cb) => ipcRenderer.on('cli-exit',     ()         => cb()),
